@@ -1,0 +1,192 @@
+/*
+  SafeSocket : Smart Overheat Protection Extension (ITT270)
+  Board : Arduino Nano ESP32 (Tools > Board > Arduino ESP32 Boards > Arduino Nano ESP32)
+          Pin Numbering: keep default "By Arduino pin (default)" so D2, D3... work
+  Libraries (Library Manager): OneWire, DallasTemperature,
+                               LiquidCrystal I2C, ESP32Servo, Blynk (optional)
+
+  Logic per channel:  Power = NOT(T) AND NOT(O)   (T = over-temp, O = overload)
+  States: NORMAL -> WARNING -> TRIPPED (latched until fault cleared + reset pressed)
+  On TRIP: buzzer + LED ON, relay cuts power FIRST, then servo ejects the plug.
+
+  Pins (change if needed)
+    D4      DS18B20 data (both probes on same bus, 4.7k pull-up to 3.3V)
+    D5 / D6   Relay CH1 / CH2
+    D9 / D10  Eject servo CH1 / CH2 (power servos from 5V, not from a pin)
+    D2 / D3   Overload toggle switch CH1 / CH2 (to GND, LOW = overload)
+    D7      Reset button (to GND)
+    D8      Buzzer        D12 Red LED (with 220 ohm resistor)
+    A4 (SDA) / A5 (SCL)  16x2 I2C LCD (address 0x27)
+  Note: Nano ESP32 pins are 3.3V logic only (not 5V tolerant).
+*/
+
+// #define USE_BLYNK   // <- uncomment when Blynk is set up
+
+#ifdef USE_BLYNK
+  #define BLYNK_TEMPLATE_ID   "YOUR_TEMPLATE_ID"
+  #define BLYNK_TEMPLATE_NAME "SafeSocket"
+  #define BLYNK_AUTH_TOKEN    "YOUR_TOKEN"
+  #include <WiFi.h>
+  #include <BlynkSimpleEsp32.h>
+  char ssid[] = "YOUR_WIFI";
+  char pass[] = "YOUR_PASSWORD";
+#endif
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+
+// ---------- Pins ----------
+#define ONE_WIRE_PIN D4
+#define BUZZER_PIN   D8
+#define LED_PIN      D12
+#define RESET_PIN    D7
+const int RELAY_PIN[2]    = {D5, D6};
+const int SERVO_PIN[2]    = {D9, D10};
+const int OVERLOAD_PIN[2] = {D2, D3};
+
+// Many relay modules are active-LOW. Swap these two if yours is.
+#define RELAY_ON  HIGH
+#define RELAY_OFF LOW
+
+// Servo angles
+const int SERVO_HOME  = 0;    // resting
+const int SERVO_EJECT = 90;   // pushes plug out
+
+// ---------- Thresholds (changeable from dashboard) ----------
+float warnTemp = 45.0;   // deg C -> WARNING (buzzer beeps)
+float tripTemp = 55.0;   // deg C -> TRIP (cut off + eject)
+
+enum State { NORMAL, WARNING, TRIPPED };
+State state[2] = {NORMAL, NORMAL};
+float temp[2]  = {0, 0};
+
+OneWire oneWire(ONE_WIRE_PIN);
+DallasTemperature sensors(&oneWire);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo ejector[2];
+
+unsigned long lastRead = 0, lastLcd = 0;
+
+#ifdef USE_BLYNK
+BLYNK_WRITE(V10) { warnTemp = param.asFloat(); }   // dashboard sliders
+BLYNK_WRITE(V11) { tripTemp = param.asFloat(); }
+#endif
+
+bool overTemp(int ch) {
+  // -127 means sensor disconnected: treat as fault for safety
+  return (temp[ch] >= tripTemp) || (temp[ch] <= -100);
+}
+bool overload(int ch) { return digitalRead(OVERLOAD_PIN[ch]) == LOW; }
+
+void tripChannel(int ch) {
+  digitalWrite(RELAY_PIN[ch], RELAY_OFF);   // 1) cut the load
+  delay(500);                               // 2) let current stop
+  ejector[ch].write(SERVO_EJECT);           // 3) push the plug out
+  state[ch] = TRIPPED;
+  Serial.printf("CH%d TRIPPED (%.1fC)\n", ch + 1, temp[ch]);
+#ifdef USE_BLYNK
+  Blynk.logEvent("overheat", String("Channel ") + (ch + 1) + " tripped!");
+#endif
+}
+
+void resetChannel(int ch) {
+  ejector[ch].write(SERVO_HOME);
+  digitalWrite(RELAY_PIN[ch], RELAY_ON);
+  state[ch] = NORMAL;
+  Serial.printf("CH%d reset\n", ch + 1);
+}
+
+void updateChannel(int ch, bool resetPressed) {
+  switch (state[ch]) {
+    case NORMAL:
+      if (overTemp(ch) || overload(ch))       tripChannel(ch);
+      else if (temp[ch] >= warnTemp)          state[ch] = WARNING;
+      break;
+    case WARNING:
+      if (overTemp(ch) || overload(ch))       tripChannel(ch);
+      else if (temp[ch] < warnTemp - 2.0)     state[ch] = NORMAL; // 2C hysteresis
+      break;
+    case TRIPPED:
+      // latch: only reset if fault is gone AND button pressed
+      if (resetPressed && !overTemp(ch) && !overload(ch)) resetChannel(ch);
+      break;
+  }
+}
+
+void updateAlerts() {
+  bool anyTrip = false, anyWarn = false;
+  for (int i = 0; i < 2; i++) {
+    if (state[i] == TRIPPED) anyTrip = true;
+    if (state[i] == WARNING) anyWarn = true;
+  }
+  if (anyTrip) {                       // continuous alarm
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(LED_PIN, HIGH);
+  } else if (anyWarn) {                // slow beep
+    bool on = (millis() / 500) % 2 == 0;
+    digitalWrite(BUZZER_PIN, on);
+    digitalWrite(LED_PIN, on);
+  } else {
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+  }
+}
+
+const char* stateName(State s) {
+  return s == NORMAL ? "OK  " : (s == WARNING ? "WARN" : "TRIP");
+}
+
+void updateLcd() {
+  for (int i = 0; i < 2; i++) {
+    lcd.setCursor(0, i);
+    char line[17];
+    snprintf(line, sizeof(line), "CH%d %5.1fC %s", i + 1, temp[i], stateName(state[i]));
+    lcd.print(line);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(RESET_PIN, INPUT_PULLUP);
+  for (int i = 0; i < 2; i++) {
+    pinMode(RELAY_PIN[i], OUTPUT);
+    pinMode(OVERLOAD_PIN[i], INPUT_PULLUP);
+    ejector[i].attach(SERVO_PIN[i]);
+    ejector[i].write(SERVO_HOME);
+    digitalWrite(RELAY_PIN[i], RELAY_ON);
+  }
+  sensors.begin();
+  lcd.init();
+  lcd.backlight();
+#ifdef USE_BLYNK
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+#endif
+}
+
+void loop() {
+#ifdef USE_BLYNK
+  Blynk.run();
+#endif
+  bool resetPressed = (digitalRead(RESET_PIN) == LOW);
+
+  if (millis() - lastRead >= 1000) {            // read sensors every 1 s
+    lastRead = millis();
+    sensors.requestTemperatures();
+    for (int i = 0; i < 2; i++) temp[i] = sensors.getTempCByIndex(i);
+#ifdef USE_BLYNK
+    Blynk.virtualWrite(V0, temp[0]);
+    Blynk.virtualWrite(V1, temp[1]);
+    Blynk.virtualWrite(V2, (int)state[0]);
+    Blynk.virtualWrite(V3, (int)state[1]);
+#endif
+  }
+
+  for (int i = 0; i < 2; i++) updateChannel(i, resetPressed);
+  updateAlerts();
+
+  if (millis() - lastLcd >= 500) { lastLcd = millis(); updateLcd(); }
+}
