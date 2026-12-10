@@ -28,14 +28,14 @@ String getStatus(float temp)
 void setup()
 {
     Serial.begin(115200);
-    sensor.begin();
+    sensors.begin();
 
     Serial.println("SafeSocket Sensor Module");
 }
 
 void loop()
 {
-    sensors.requestsTemperatures();
+    sensors.requestTemperatures();
 
     temp1 = sensors.getTempCByIndex(0);
     temp2 = sensors.getTempCByIndex(1);
