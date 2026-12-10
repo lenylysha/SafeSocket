@@ -1,1 +1,56 @@
+#include <OneWire.h>
+#include <DallasTemperature.h>
 
+//DS18B20 DATA PIN
+#define ONE_WIRE_BUS 4
+
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+float temp1;
+float temp2;
+
+float warnTemp = 45.0;
+float tripTemp = 55.0;
+
+String getStatus(float temp)
+{
+    if(temp >= tripTemp)
+        return "TRIPPED";
+
+    else if( temp >= warnTemp)
+        return "WARNING";
+
+    else
+        return "NORMAL";
+}
+
+void setup()
+{
+    Serial.begin(115200);
+    sensor.begin();
+
+    Serial.println("SafeSocket Sensor Module");
+}
+
+void loop()
+{
+    sensors.requestsTemperatures();
+
+    temp1 = sensors.getTempCByIndex(0);
+    temp2 = sensors.getTempCByIndex(1);
+
+    Serial.print("Sensor 1: ");
+    Serial.print(temp1);
+    Serial.print(" C | ");
+    Serial.println(getStatus(temp1));
+
+    Serial.print("Sensor 2: ");
+    Serial.print(temp2);
+    Serial.print(" C | ");
+    Serial.println(getStatus(temp2));
+
+    Serial.println("------------------");
+
+    delay(1000);
+}
