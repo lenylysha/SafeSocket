@@ -1,56 +1,78 @@
+#include "sensor_display.h"
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <LiquidCrystal_I2C.h>
 
-//DS18B20 DATA PIN
-#define ONE_WIRE_BUS 4
-
-OneWire oneWire(ONE_WIRE_BUS);
-DallasTemperature sensors(&oneWire);
-
-float temp1;
-float temp2;
+#define ONE_WIRE_PIN D4   // both DS18B20 probes, 4.7k pull-up to 3.3V
 
 float warnTemp = 45.0;
 float tripTemp = 55.0;
 
-String getStatus(float temp)
-{
-    if(temp >= tripTemp)
-        return "TRIPPED";
+static OneWire oneWire(ONE_WIRE_PIN);
+static DallasTemperature sensors(&oneWire);
+static LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-    else if( temp >= warnTemp)
-        return "WARNING";
+static float temp[2] = {DEVICE_DISCONNECTED_C, DEVICE_DISCONNECTED_C};
+static bool  tripped[2] = {false, false};
+static unsigned long lastRead = 0, lastLcd = 0;
 
-    else
-        return "NORMAL";
+float getTemp(int ch)     { return temp[ch]; }
+bool  sensorFault(int ch) { return temp[ch] <= -100; }
+bool  isOverheat(int ch)  { return sensorFault(ch) || temp[ch] >= tripTemp; }
+bool  isWarning(int ch)   { return !sensorFault(ch) && temp[ch] >= warnTemp; }
+void  setTripDisplay(int ch, bool t) { tripped[ch] = t; }
+
+static void readProbes() {
+  for (int i = 0; i < 2; i++) temp[i] = sensors.getTempCByIndex(i);
 }
 
-void setup()
-{
-    Serial.begin(115200);
-    sensors.begin();
-
-    Serial.println("SafeSocket Sensor Module");
+static const char* statusText(int ch) {
+  if (tripped[ch])    return "TRIP";
+  if (sensorFault(ch)) return "ERROR";
+  if (isOverheat(ch)) return "HOT";
+  if (isWarning(ch))  return "WARN";
+  return "SAFE";
 }
 
-void loop()
-{
+// 3 s of temperature + status, then 2 s of threshold limits
+static void updateLcd() {
+  char line[2][17];
+  if (millis() % 5000 < 3000) {
+    for (int i = 0; i < 2; i++) {
+      if (sensorFault(i))
+        snprintf(line[i], 17, "CH%d  --.-C %-5s", i + 1, statusText(i));
+      else
+        snprintf(line[i], 17, "CH%d %5.1fC %-5s", i + 1, temp[i], statusText(i));
+    }
+  } else {
+    snprintf(line[0], 17, "Warn limit %4.1fC", warnTemp);
+    snprintf(line[1], 17, "Trip limit %4.1fC", tripTemp);
+  }
+  for (int i = 0; i < 2; i++) {
+    lcd.setCursor(0, i);
+    lcd.print(line[i]);
+  }
+}
+
+void sensorBegin() {
+  lcd.init();
+  lcd.backlight();
+  sensors.begin();
+  sensors.requestTemperatures();        // first reading waits
+  readProbes();
+  sensors.setWaitForConversion(false);  // later readings don't block
+  sensors.requestTemperatures();
+  lastRead = millis();
+}
+
+void sensorUpdate() {
+  if (millis() - lastRead >= 1000) {
+    lastRead = millis();
+    readProbes();
     sensors.requestTemperatures();
-
-    temp1 = sensors.getTempCByIndex(0);
-    temp2 = sensors.getTempCByIndex(1);
-
-    Serial.print("Sensor 1: ");
-    Serial.print(temp1);
-    Serial.print(" C | ");
-    Serial.println(getStatus(temp1));
-
-    Serial.print("Sensor 2: ");
-    Serial.print(temp2);
-    Serial.print(" C | ");
-    Serial.println(getStatus(temp2));
-
-    Serial.println("------------------");
-
-    delay(1000);
+  }
+  if (millis() - lastLcd >= 500) {
+    lastLcd = millis();
+    updateLcd();
+  }
 }
